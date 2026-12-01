@@ -3127,11 +3127,16 @@ function viewPerformance() {
           <span class="text-[10px] font-bold text-slate-400">${heat.filter(c => c.count > 0).length} active day${heat.filter(c => c.count > 0).length !== 1 ? 's' : ''}</span>
         </div>
         <div class="grid grid-cols-7 gap-1">
-          ${heat.map(c => `
-            <div class="aspect-square rounded-[4px] relative group cursor-default transition-transform hover:scale-110"
-              style="${perfHeatColor(c.count)}${c.isToday ? ';box-shadow:0 0 0 2px #8b5cf6' : ''}"
-              title="${fmtDate(c.date.getTime())} • ${c.count} attempt${c.count !== 1 ? 's' : ''}">
-            </div>`).join('')}
+          ${heat.map(c => {
+            const tip = `${fmtDate(c.date.getTime())} • ${c.count} attempt${c.count !== 1 ? 's' : ''}`;
+            return `
+            <div class="aspect-square rounded-[4px] relative cursor-pointer transition-transform hover:scale-110 active:scale-90"
+              data-heat-cell
+              data-heat-tip="${esc(tip)}"
+              aria-label="${esc(tip)}"
+              style="${perfHeatColor(c.count)}${c.isToday ? ';box-shadow:0 0 0 2px #8b5cf6' : ''};touch-action:manipulation">
+            </div>`;
+          }).join('')}
         </div>
         <div class="flex items-center justify-between mt-2">
           <span class="text-[9px] font-semibold text-slate-400">28 days ago</span>
@@ -3141,6 +3146,7 @@ function viewPerformance() {
             <span class="text-[9px] font-semibold text-slate-400 ml-1">More</span>
           </div>
         </div>
+        <p class="text-[9px] font-semibold text-slate-400 text-center mt-2 md:hidden">Tap a day to see attempts</p>
       </div>
 
       <div class="lg:col-span-3 glass rounded-2xl p-4">
@@ -3205,6 +3211,13 @@ function viewPerformance() {
           </button>`;
         }).join('')}
       </div>
+    </div>
+
+    <!-- Floating heatmap tooltip — MUST live outside .glass (backdrop-filter breaks position:fixed) -->
+    <div id="heatTooltip"
+         class="fixed z-[60] pointer-events-none opacity-0 transition-opacity duration-150"
+         style="left:0;top:0;background:#0f172a;color:#fff;padding:.4rem .65rem;border-radius:.5rem;font-size:.7rem;font-weight:600;white-space:nowrap;box-shadow:0 8px 20px -8px rgba(15,23,42,.6);">
+      <span id="heatTooltipText"></span>
     </div>
   </div>`;
 }
@@ -3919,7 +3932,93 @@ function setupPerformanceView() {
       render();
     });
   }
-  bindAboutTriggers(); 
+  bindAboutTriggers();
+
+  /* ---- Heatmap tooltip: hover on desktop, tap on touch ---- */
+  const tip      = root.querySelector('#heatTooltip');
+  const tipText  = root.querySelector('#heatTooltipText');
+  const cells    = root.querySelectorAll('[data-heat-cell]');
+  if (!tip || !tipText || !cells.length) return;
+
+  let activeCell = null;
+
+  const hideTip = () => {
+    tip.style.opacity = '0';
+    activeCell = null;
+  };
+
+  const showTipFor = (cell) => {
+    tipText.textContent = cell.dataset.heatTip || '';
+
+    const r   = cell.getBoundingClientRect();
+    const tw  = tip.offsetWidth;
+    const th  = tip.offsetHeight;
+    const vw  = window.innerWidth;
+    const PAD = 8;
+
+    /* Horizontal: center on cell, clamp to viewport */
+    let x = r.left + r.width / 2;
+    x = Math.max(PAD + tw / 2, Math.min(vw - PAD - tw / 2, x));
+
+    /* Vertical: above the cell if it fits, otherwise below */
+    let y, transform;
+    if (r.top - th - 6 >= PAD) {
+      y = r.top - 6;
+      transform = 'translate(-50%, -100%)';
+    } else {
+      y = r.bottom + 6;
+      transform = 'translate(-50%, 0)';
+    }
+
+    tip.style.left = x + 'px';
+    tip.style.top  = y + 'px';
+    tip.style.transform = transform;
+    tip.style.opacity = '1';
+  };
+
+  cells.forEach((cell) => {
+    /* Desktop: show on hover, hide on leave */
+    cell.addEventListener('pointerenter', (e) => {
+      if (e.pointerType !== 'mouse') return;
+      activeCell = cell;
+      showTipFor(cell);
+    });
+    cell.addEventListener('pointerleave', (e) => {
+      if (e.pointerType !== 'mouse') return;
+      hideTip();
+    });
+
+    /* Touch + mouse: tap toggles */
+    cell.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (activeCell === cell && tip.style.opacity === '1') {
+        hideTip();
+      } else {
+        activeCell = cell;
+        showTipFor(cell);
+      }
+    });
+  });
+
+  /* Outside tap → hide */
+  if (root.dataset.heatTapWired !== '1') {
+    root.dataset.heatTapWired = '1';
+    document.addEventListener('pointerdown', (e) => {
+      const t = document.getElementById('heatTooltip');
+      if (!t || t.style.opacity !== '1') return;
+      if (e.target.closest('[data-heat-cell]')) return;
+      t.style.opacity = '0';
+    }, { passive: true });
+  }
+
+  /* Scroll → hide */
+  if (root.dataset.heatScrollWired !== '1') {
+    root.dataset.heatScrollWired = '1';
+    window.addEventListener('scroll', () => {
+      const t = document.getElementById('heatTooltip');
+      if (t) t.style.opacity = '0';
+    }, { passive: true });
+  }
 }
 
 /* =========================================================================
