@@ -320,6 +320,93 @@ function refreshIcons() {
   catch (e) { /* icons are non-critical */ }
 }
 
+/* Whether this attempt has a PIN configured (creator can unlock it) */
+function hasReviewPin(attempt) {
+  if (!attempt || !attempt.settings) return false;
+  return String(attempt.settings.reviewPin || '').trim().length > 0;
+}
+
+/* Whether this attempt is allowed to reveal correct answers / explanations */
+function canRevealAnswers(attempt) {
+  if (!attempt || !attempt.settings) return true;
+  if (attempt.settings.showCorrectAnswers !== false) return true;
+  // Answers hidden — allowed only if user entered the correct PIN this session
+  return App.unlockedAttempts.has(attempt.id);
+}
+
+/* Smooth PIN modal — reuses the shared modal open/close animations */
+function openPinModal(attemptId, onSuccess) {
+  const att = DB.attempts.find((a) => a.id === attemptId);
+  if (!att) { toast('Attempt not found.', 'error'); return; }
+  if (!hasReviewPin(att)) {
+    toast('No PIN configured for this test.', 'error');
+    return;
+  }
+
+  openModal({
+    title: 'Unlock Answers',
+    subtitle: 'Enter the PIN to reveal correct answers.',
+    size: 'sm',
+    body: `
+      <div class="text-center mb-4">
+        <div class="w-14 h-14 mx-auto rounded-2xl bg-primary-50 border border-primary-100 flex items-center justify-center mb-2">
+          ${icon('lock', 'w-7 h-7 text-primary-600')}
+        </div>
+        <p class="text-sm text-slate-600">This test's answers are locked by the creator.</p>
+      </div>
+      <label class="lbl text-center" for="pinModalInput">Enter PIN</label>
+      <input id="pinModalInput" type="text" inputmode="numeric" maxlength="8"
+             class="inp text-center text-2xl font-extrabold tracking-[0.5em]"
+             placeholder="••••" autocomplete="off">
+      <p id="pinModalError" class="text-[11px] font-semibold text-rose-600 mt-1.5 min-h-[1.1em] text-center"></p>
+    `,
+    footer: `
+      <button data-action="close-modal" class="btn btn-ghost btn-sm">Cancel</button>
+      <button id="pinModalSubmit" class="btn btn-primary btn-sm">
+        ${icon('unlock', 'w-3.5 h-3.5')}Unlock
+      </button>`
+  });
+
+  const input  = $('#pinModalInput');
+  const submit = $('#pinModalSubmit');
+  const errEl  = $('#pinModalError');
+  const correct = String(att.settings.reviewPin || '').trim();
+
+  const showError = (msg) => {
+    if (!errEl) return;
+    errEl.textContent = msg;
+    if (input) {
+      input.classList.add('border-rose-400', 'bg-rose-50/50');
+      input.value = '';
+      input.focus();
+      setTimeout(() => input.classList.remove('border-rose-400', 'bg-rose-50/50'), 700);
+    }
+  };
+
+  const tryUnlock = () => {
+    const entered = (input?.value || '').trim();
+    if (!entered) { showError('Enter the PIN.'); return; }
+    if (entered !== correct) { showError('Incorrect PIN — try again.'); return; }
+
+    App.unlockedAttempts.add(attemptId);
+    closeModal();
+    toast('Answers unlocked.', 'success');
+    if (typeof onSuccess === 'function') onSuccess();
+  };
+
+  if (submit) submit.addEventListener('click', tryUnlock);
+  if (input) {
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); tryUnlock(); }
+    });
+    // numeric-only filtering as you type
+    input.addEventListener('input', () => {
+      input.value = input.value.replace(/\D/g, '').slice(0, 8);
+    });
+    setTimeout(() => input.focus(), 250);
+  }
+}
+
 /* ----------------------------- Storage ----------------------------- */
 const STORE_KEY = 'exampro.v1';
 
@@ -332,6 +419,7 @@ function defaultSettings() {
     shuffleOptions: false,
     allowUnanswered: true,
     showCorrectAnswers: true,
+    reviewPin: '',
     timeLimit: 0,
     passingPercentage: 0
   };
@@ -464,7 +552,8 @@ const App = {
   allAttemptsSearch: '',
   allAttemptsDate: '',
   collapsedQ: new Set(),       // question IDs that are collapsed
-  selectedQs: new Set()        // question IDs selected for bulk ops
+  selectedQs: new Set(),       // question IDs selected for bulk ops
+  unlockedAttempts: new Set()  // attempt IDs unlocked via PIN this session
 };
 
 const NAV_ITEMS = [
@@ -531,7 +620,8 @@ function openModal({ title, subtitle = '', body = '', footer = '', size = 'md' }
   root.innerHTML = `
     <div class="modal-root fixed inset-0 z-[90] flex items-end sm:items-center justify-center sm:p-4">
       <div data-modal-backdrop class="modal-backdrop absolute inset-0 bg-slate-900/50 backdrop-blur-sm"></div>
-      <div class="modal-panel relative w-full ${widths[size] || widths.md} bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl max-h-[92vh] flex flex-col overflow-hidden">
+      <div class="modal-panel relative w-full ${widths[size] || widths.md} bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl max-h-[92vh] flex flex-col overflow-hidden"
+          style="padding-bottom: env(safe-area-inset-bottom);">
         <div class="flex items-start justify-between gap-4 px-5 py-4 border-b border-slate-100">
           <div class="min-w-0">
             <h3 class="text-base font-bold text-slate-900 leading-tight">${esc(title)}</h3>
@@ -617,6 +707,10 @@ function updateNav() {
 }
 
 function showView(name) {
+  // Leaving the review view? Forget any PIN unlock so the next visit re-locks.
+  if (App.view === 'review' && name !== 'review' && App.reviewAttemptId) {
+    App.unlockedAttempts.delete(App.reviewAttemptId);
+  }
   App.view = name;
   render();
   window.scrollTo({ top: 0, behavior: 'auto' });
@@ -1188,7 +1282,9 @@ function viewDashboard() {
                 </div>
               </div>
               <button data-action="review-attempt" data-id="${best.id}" data-back="dashboard" class="btn btn-ghost btn-sm w-full mt-3">
-                ${icon('eye', 'w-3.5 h-3.5')}Review
+                ${canRevealAnswers(best)
+                  ? `${icon('eye', 'w-3.5 h-3.5')}Review`
+                  : `${icon('lock', 'w-3.5 h-3.5')}Unlock`}
               </button>
             </div>
           </div>` : ''}
@@ -1303,8 +1399,18 @@ function setupCreateView() {
       if (el.type === 'checkbox') val = el.checked;
       else if (el.type === 'number') val = el.value === '' ? 0 : Number(el.value);
       else val = el.value;
+
+      if (key === 'reviewPin') {
+        el.value = String(el.value || '').replace(/\D/g, '').slice(0, 8);
+        val = el.value;
+      }
+
       App.draftTest.settings[key] = val;
       updateCreateStats();
+
+      if (key === 'showCorrectAnswers') {
+        render();  // show/hide the PIN field
+      }
     }
   });
 
@@ -1739,6 +1845,16 @@ function getLiveIssues(t) {
   });
   const mpq = Number(t.settings.marksPerQuestion);
   if (!mpq || mpq <= 0) issues.push({ msg: 'Marks per question must be > 0' });
+
+  if (t.settings.showCorrectAnswers === false) {
+    const pin = String(t.settings.reviewPin || '').trim();
+    if (!pin) {
+      issues.push({ msg: 'Set a review PIN — required when answers are hidden' });
+    } else if (!/^\d{4,8}$/.test(pin)) {
+      issues.push({ msg: 'Review PIN must be 4–8 digits' });
+    }
+  }
+
   return issues;
 }
 
@@ -1906,6 +2022,27 @@ function viewCreate() {
         ${toggleSwitch('allowUnanswered', 'Allow unanswered', s.allowUnanswered, 'Skip questions freely')}
         ${toggleSwitch('showCorrectAnswers', 'Show answers after submit', s.showCorrectAnswers, 'Reveal in review')}
       </div>
+      ${!s.showCorrectAnswers ? `
+      <div class="mt-3 rounded-xl border border-primary-200 bg-primary-50/40 p-3"
+           style="animation:fadeSlide .22s ease">
+        <label class="lbl flex items-center gap-1.5" for="reviewPinInput">
+          ${icon('lock', 'w-3 h-3')}Review Unlock PIN *
+          <span class="font-normal text-[10px] text-slate-500 normal-case tracking-normal">
+            (4–8 digits, required)
+          </span>
+        </label>
+        <div class="relative">
+          <span class="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400">${icon('key-round', 'w-4 h-4')}</span>
+          <input id="reviewPinInput" type="text" inputmode="numeric" maxlength="8"
+                 data-setting="reviewPin" value="${esc(s.reviewPin || '')}"
+                 placeholder="e.g. 1234"
+                 class="inp pl-9 tracking-[0.4em] font-bold text-center" autocomplete="off">
+        </div>
+        <p class="text-[10px] text-slate-500 mt-1.5 leading-snug">
+          Users must enter this PIN after submitting to reveal correct answers.
+          ${!s.reviewPin ? `<span class="text-rose-600 font-semibold">Set a PIN before publishing.</span>` : ''}
+        </p>
+      </div>` : ''}
     </div>
 
     <!-- ===== Live validation summary ===== -->
@@ -4959,7 +5096,7 @@ function viewResult() {
     </div>
 
     <!-- ===== WEAK QUESTIONS ===== -->
-    ${weak.length ? `
+    ${canRevealAnswers(attempt) && weak.length ? `
       <div class="glass rounded-2xl p-4 border-l-4 border-rose-400">
         <div class="flex items-start justify-between gap-2 mb-2">
           <div class="flex items-center gap-2 min-w-0">
@@ -4976,10 +5113,11 @@ function viewResult() {
               <p class="text-[11px] text-slate-700 leading-snug line-clamp-2">${esc(q.text)}</p>
             </div>`).join('')}
         </div>
+        ${canRevealAnswers(attempt) ? `
         <button data-action="review-attempt" data-id="${attempt.id}" data-back="result"
           class="btn btn-ghost btn-sm w-full mt-2.5">
           ${icon('search', 'w-3.5 h-3.5')}Review these answers
-        </button>
+        </button>` : ''}
       </div>` : (r.incorrect === 0 ? `
       <div class="glass rounded-2xl p-4 border-l-4 border-emerald-400 flex items-center gap-3">
         <span class="w-9 h-9 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">${icon('sparkles', 'w-4 h-4')}</span>
@@ -4991,9 +5129,17 @@ function viewResult() {
 
     <!-- ===== ACTIONS ===== -->
     <div class="glass rounded-2xl p-3 flex flex-col sm:flex-row gap-2 sticky bottom-[4.6rem] md:bottom-4 z-20">
-      <button data-action="review-attempt" data-id="${attempt.id}" data-back="result" class="btn btn-primary flex-1">
-        ${icon('eye', 'w-4 h-4')}Review Answers
-      </button>
+      ${canRevealAnswers(attempt)
+        ? `<button data-action="review-attempt" data-id="${attempt.id}" data-back="result" class="btn btn-primary flex-1">
+             ${icon('eye', 'w-4 h-4')}Review Answers
+           </button>`
+        : hasReviewPin(attempt)
+          ? `<button id="unlockResultBtn" class="btn btn-primary flex-1">
+               ${icon('lock', 'w-4 h-4')}Unlock Answers
+             </button>`
+          : `<button disabled class="btn btn-ghost flex-1" title="The creator didn't set an unlock PIN for this test">
+               ${icon('lock', 'w-4 h-4')}Answers Locked
+             </button>`}
       ${testExists ? `
         <button data-action="start-test" data-id="${attempt.testId}" class="btn btn-ghost flex-1">
           ${icon('rotate-ccw', 'w-4 h-4')}Retake
@@ -5035,6 +5181,19 @@ function setupResultView() {
   if (dlBtn && !dlBtn.dataset.wired) {
     dlBtn.dataset.wired = '1';
     dlBtn.addEventListener('click', () => downloadResultImage(attempt));
+  }
+
+  // PIN-gated review
+  const unlockBtn = document.getElementById('unlockResultBtn');
+  if (unlockBtn && !unlockBtn.dataset.wired) {
+    unlockBtn.dataset.wired = '1';
+    unlockBtn.addEventListener('click', () => {
+      App.reviewAttemptId = attempt.id;
+      App.reviewBack = 'result';
+      openPinModal(attempt.id, () => {
+        showView('review');
+      });
+    });
   }
 
   /* ---- Already animated this attempt → apply final state instantly ---- */
@@ -5103,6 +5262,31 @@ function viewReview() {
         <p class="text-sm text-slate-500 mt-1">This attempt may have been deleted.</p>
         <button data-action="nav" data-view="performance" class="btn btn-primary mt-4">
           ${icon('arrow-left', 'w-4 h-4')}Back to Performance
+        </button>
+      </div>
+    </div>`;
+  }
+
+  /* Answers are hidden for this attempt — block the review entirely */
+  if (!canRevealAnswers(att)) {
+    const pinExists = hasReviewPin(att);
+    return `<div class="space-y-4" style="animation:fadeSlide .25s ease">
+      <div class="glass rounded-2xl p-8 text-center">
+        <div class="w-14 h-14 mx-auto rounded-2xl bg-primary-50 border border-primary-100 flex items-center justify-center mb-3">
+          ${icon('lock', 'w-7 h-7 text-primary-600')}
+        </div>
+        <h3 class="text-base font-bold text-slate-900">Answers are locked</h3>
+        <p class="text-sm text-slate-500 mt-1 max-w-sm mx-auto leading-relaxed">
+          ${pinExists
+            ? 'This test requires a PIN to reveal correct answers. Enter it to unlock the review.'
+            : 'The test creator disabled answer review for this test and no unlock PIN was configured. Your score summary is still available on the result page.'}
+        </p>
+        ${pinExists ? `
+          <button id="unlockReviewBtn" class="btn btn-primary mt-4">
+            ${icon('unlock', 'w-4 h-4')}Unlock with PIN
+          </button>` : ''}
+        <button data-review-back class="btn btn-ghost btn-sm mt-2">
+          ${icon('arrow-left', 'w-4 h-4')}Back
         </button>
       </div>
     </div>`;
@@ -5372,6 +5556,16 @@ function viewReview() {
 function setupReviewView() {
   const root = $('#view-container');
   if (!root) return;
+
+  /* PIN unlock (only present on the lock screen) */
+  const unlockBtn = root.querySelector('#unlockReviewBtn');
+  if (unlockBtn) {
+    unlockBtn.addEventListener('click', () => {
+      const att = DB.attempts.find((a) => a.id === App.reviewAttemptId);
+      if (!att) { toast('Attempt not found.', 'error'); return; }
+      openPinModal(att.id, () => render());
+    });
+  }
 
   /* Filter tabs */
   root.querySelectorAll('[data-review-filter]').forEach(btn => {
@@ -6563,9 +6757,9 @@ function openAboutModal() {
                   progress never leave this device. If this tool helps you, a kind word goes a long way.
                 </p>
                 <div class="flex flex-wrap gap-1.5 mt-2.5">
-                  <a href="shankarwork2401@gmail.com"
-                     class="chip hover:bg-primary-50 hover:border-primary-300 hover:text-primary-700 transition-colors">
-                     ${icon('mail', 'w-3 h-3')}Email
+                  <a href="mailto:shankarwork2401@gmail.com"
+                    class="chip hover:bg-primary-50 hover:border-primary-300 hover:text-primary-700 transition-colors">
+                    ${icon('mail', 'w-3 h-3')}Email
                   </a>
                   <a href="https://github.com/shankar2006458" target="_blank" rel="noopener noreferrer"
                     class="chip hover:bg-primary-50 hover:border-primary-300 hover:text-primary-700 transition-colors">
